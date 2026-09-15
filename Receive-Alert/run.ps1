@@ -498,9 +498,12 @@ try {
                 try {
                     $dateInvoice = Get-Date
                     $invoice = @{ 
-                        client_id    = $HaloClientDattoMatch
-                        invoice_date = $dateInvoice
-                        lines        = @(@{entity_type = "labour"; ticket_id = $TicketID })
+                        client_id           = $HaloClientDattoMatch
+                        invoice_date        = $dateInvoice
+                        reference           = "API"
+                        notes_1             = "API"
+                        cust_order_number   = "API"
+                        lines               = @(@{entity_type = "labour"; ticket_id = $TicketID })
                     }
 
                     $null = New-HaloInvoice -Invoice $invoice 
