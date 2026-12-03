@@ -30,6 +30,8 @@
     "EnableContractValidation": true,
     "ContractTicketTypeId": 8,
     "NonContractTicketTypeId": 9,
+    "CustomerDeviceOverridesFieldId": 115,
+    "AssuredSupportTicketTypeId": 1,
     "NonContractChargeRate": 0,
     "ValidateDeviceSupport": true,
     "DefaultDeviceType": "PC"

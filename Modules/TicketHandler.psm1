@@ -506,6 +506,20 @@ function Invoke-HostsAlert {
     $null = New-HaloTicketWithFallback -HaloTicketCreate $HaloTicketCreate
 }
 
+function Get-OpenTicketsForAlertConsolidation {
+    param([string]$DeviceName, [hashtable]$TicketScope)
+
+    # SearchSummary avoids the Halo search ambiguity for device names ending in numbers.
+    $tickets = Get-HaloTicket -SearchSummary "Device: $DeviceName" -OpenOnly -FullObjects
+    if ($TicketScope) {
+        $tickets = $tickets | Where-Object {
+            $_ -and $_.client_id -eq $TicketScope.client_id -and
+                $_.site_id -eq $TicketScope.site_id -and $_.tickettype_id -eq $TicketScope.tickettype_id
+        }
+    }
+    return $tickets
+}
+
 function Find-ExistingSecurityAlert {
     <#
     .SYNOPSIS
@@ -524,7 +538,9 @@ function Find-ExistingSecurityAlert {
         [Parameter(Mandatory)]
         [string]$DeviceName,
         [Parameter(Mandatory)]
-        [string]$AlertType
+        [string]$AlertType,
+
+        [hashtable]$TicketScope
     )
     
     # Check if consolidation is enabled
@@ -579,9 +595,7 @@ function Find-ExistingSecurityAlert {
         
         Write-Host "Searching for existing tickets matching pattern: $searchPattern"
         
-        # Search for tickets using Halo API with -SearchSummary and -OpenOnly (so all results are already open)
-        # Using -SearchSummary instead of -Search to work around API bug with device names ending in numbers
-        $searchResults = Get-HaloTicket -SearchSummary "Device: $DeviceName" -OpenOnly -FullObjects
+        $searchResults = Get-OpenTicketsForAlertConsolidation -DeviceName $DeviceName -TicketScope $TicketScope
         
         # Safely handle search results count
         $resultCount = if ($searchResults -and $searchResults.Count) { $searchResults.Count } else { 0 }
@@ -778,7 +792,9 @@ function Test-AlertConsolidation {
         [Parameter(Mandatory)]
         [PSObject]$HaloTicketCreate,
         [Parameter(Mandatory)]
-        [PSObject]$AlertWebhook
+        [PSObject]$AlertWebhook,
+
+        [hashtable]$TicketScope
     )
     
     try {
@@ -812,7 +828,7 @@ function Test-AlertConsolidation {
         Write-Host "Testing consolidation for device '$deviceName' and alert type '$alertType'"
         
         # Search for existing ticket
-        $existingTicket = Find-ExistingSecurityAlert -DeviceName $deviceName -AlertType $alertType
+        $existingTicket = Find-ExistingSecurityAlert -DeviceName $deviceName -AlertType $alertType -TicketScope $TicketScope
         
         if ($existingTicket) {
             Write-Host "Found existing ticket for consolidation: $($existingTicket.id)"
@@ -865,7 +881,9 @@ function Find-ExistingMemoryUsageAlert {
         [Parameter(Mandatory)]
         [string]$DeviceName,
         [Parameter(Mandatory)]
-        [int]$MemoryPercentage
+        [int]$MemoryPercentage,
+
+        [hashtable]$TicketScope
     )
     
     # Check if consolidation is enabled
@@ -911,7 +929,7 @@ function Find-ExistingMemoryUsageAlert {
         Write-Host "Searching for existing memory usage tickets for device: $DeviceName"
         
         # Search for tickets with memory usage pattern for this device
-        $searchResults = Get-HaloTicket -SearchSummary "Device: $DeviceName" -OpenOnly -FullObjects
+        $searchResults = Get-OpenTicketsForAlertConsolidation -DeviceName $DeviceName -TicketScope $TicketScope
         
         # Safely handle search results count
         $resultCount = if ($searchResults -and $searchResults.Count) { $searchResults.Count } else { 0 }
@@ -962,7 +980,9 @@ function Test-MemoryUsageConsolidation {
         [Parameter(Mandatory)]
         [PSObject]$HaloTicketCreate,
         [Parameter(Mandatory)]
-        [PSObject]$AlertWebhook
+        [PSObject]$AlertWebhook,
+
+        [hashtable]$TicketScope
     )
     
     try {
@@ -996,7 +1016,7 @@ function Test-MemoryUsageConsolidation {
         Write-Host "Testing memory usage consolidation for device '$deviceName' at $memoryPercentage% usage"
         
         # Search for existing memory usage ticket
-        $existingTicket = Find-ExistingMemoryUsageAlert -DeviceName $deviceName -MemoryPercentage $memoryPercentage
+        $existingTicket = Find-ExistingMemoryUsageAlert -DeviceName $deviceName -MemoryPercentage $memoryPercentage -TicketScope $TicketScope
         
         if ($existingTicket) {
             Write-Host "Found existing memory usage ticket for consolidation: $($existingTicket.id)"

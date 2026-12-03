@@ -218,6 +218,14 @@ try {
         $HaloClientDattoMatch = $HaloClientID
     
         Write-Host "Client ID in Halo - $($HaloClientDattoMatch)"
+
+        $customerDeviceOverrides = $null
+        $customerDeviceOverridesFieldId = Get-AlertingConfig -Path "ContractManagement.CustomerDeviceOverridesFieldId" -DefaultValue 0
+        if ($customerDeviceOverridesFieldId -gt 0 -and $HaloClientDattoMatch) {
+            $haloCustomer = Get-HaloClient -ClientID $HaloClientDattoMatch -IncludeDetails
+            $overridesField = $haloCustomer.customfields | Where-Object { $_.id -eq $customerDeviceOverridesFieldId } | Select-Object -First 1
+            $customerDeviceOverrides = $overridesField.value
+        }
     
         # Retrieve contracts with full objects to get custom fields (CFDevicesSupported)
         try {
@@ -247,7 +255,9 @@ try {
             -DattoDevice $DattoDevice `
             -ClientID $HaloClientDattoMatch `
             -ContractTicketTypeId (Get-AlertingConfig -Path "ContractManagement.ContractTicketTypeId" -DefaultValue 8) `
-            -NonContractTicketTypeId (Get-AlertingConfig -Path "ContractManagement.NonContractTicketTypeId" -DefaultValue 9)
+            -NonContractTicketTypeId (Get-AlertingConfig -Path "ContractManagement.NonContractTicketTypeId" -DefaultValue 9) `
+            -CustomerDeviceOverrides $customerDeviceOverrides `
+            -AssuredSupportTicketTypeId (Get-AlertingConfig -Path "ContractManagement.AssuredSupportTicketTypeId" -DefaultValue 0)
     
         Write-Host "Contract Decision Summary:"
         Write-Host "  Device Type: $($contractDecision.DeviceType)"
@@ -260,8 +270,12 @@ try {
         # === NEW: Customer Alert Routing Check ===
         # Check if this alert should be routed to customer instead of creating a ticket
         $customerRoutingEnabled = Get-AlertingConfig -Path "CustomerAlertRouting.EnableRouting" -DefaultValue $false
+        $isResolvedAlert = $Request.Body.resolvedAlert -eq "true"
     
-        if ($customerRoutingEnabled -and -not $Request.Body.resolvedAlert) {
+        if ($contractDecision.IsCustomerOverride) {
+            Write-Host "Using the configured ticket destination for this device."
+        }
+        elseif ($customerRoutingEnabled -and -not $Request.Body.resolvedAlert) {
             Write-Host "=== Checking Customer Alert Routing ==="
         
             # Get customer name from Halo client
@@ -367,9 +381,6 @@ try {
             Write-Host "No contract ID added (non-contract ticket)"
         }
     
-        # Store contract decision for later use (e.g., in action creation)
-        $script:ContractDecision = $contractDecision
-
         # Check for existing ticket with this alert UID using the Alerts Report
         $ticketidHalo = $null
         $targetUID = $Request.Body.alertUID
@@ -389,7 +400,26 @@ try {
             if ($matchingAlert) {
                 $ticketidHalo = $matchingAlert.Faultid
                 Write-Host "Found matching open ticket with ID: $ticketidHalo (Status: $($matchingAlert.tstatusdesc))"
-            
+            }
+            else {
+                Write-Host "No matching open ticket found for Alert UID: $targetUID"
+
+                $closedAlert = $alertsFromReport | Where-Object { $_.CFDattoAlertUID -eq $targetUID }
+                if ($closedAlert) {
+                    Write-Host "Found closed ticket with this UID: $($closedAlert.Faultid) (Status: $($closedAlert.tstatusdesc))"
+                }
+            }
+        }
+        catch {
+            Write-Host "ERROR searching for existing tickets using report: $($_.Exception.Message)" -ForegroundColor Red
+        }
+
+        if ($isResolvedAlert) {
+            Write-Host "Processing resolved alert for UID: $targetUID"
+
+            if ($null -ne $ticketidHalo) {
+                $TicketID = $ticketidHalo
+
                 # Add the "Resolved by Datto Automation" action
                 $dateArrival = (Get-Date).AddMinutes(-5)
                 $dateEnd = Get-Date
@@ -397,7 +427,7 @@ try {
             
                 # Build action with appropriate charge rate
                 $ActionUpdate = @{
-                    ticket_id            = $ticketidHalo
+                    ticket_id            = $TicketID
                     actionid             = 23
                     outcome              = "Remote"
                     outcome_id           = 23
@@ -409,51 +439,24 @@ try {
                     sendemail            = $false
                 }
             
-                # Apply charge rate if this is a non-contract ticket
-                # Check if we have the contract decision from ticket creation
-                if ($script:ContractDecision -and $script:ContractDecision.ChargeRate -eq 0) {
+                if ($contractDecision.ChargeRate -eq 0 -or $contractDecision.TicketTypeId -ne 8) {
                     $ActionUpdate.chargerate = 0
-                    Write-Host "Applied charge rate 0 (non-contract ticket)"
-                }
-                elseif ($script:ContractDecision -and $script:ContractDecision.TicketTypeId -ne 8) {
-                    # Non-contract ticket type - apply no charge
-                    $ActionUpdate.chargerate = 0
-                    Write-Host "Applied charge rate 0 (non-contract ticket type: $($script:ContractDecision.TicketTypeId))"
-                }
-                else {
-                    Write-Host "Using default charge rate (contract ticket or rate not specified)"
+                    Write-Host "Applied zero charge to the automated resolution"
                 }
             
                 try {
                     $null = New-HaloAction -Action $ActionUpdate
-                    Write-Host "Successfully added resolution action to ticket $ticketidHalo"
+                    Write-Host "Successfully added resolution action to ticket $TicketID"
                 }
                 catch {
-                    Write-Host "ERROR adding resolution action to ticket $ticketidHalo`: $($_.Exception.Message)" -ForegroundColor Red
+                    if ($contractDecision.IsCustomerOverride) {
+                        throw
+                    }
+                    Write-Host "ERROR adding resolution action to ticket $TicketID`: $($_.Exception.Message)" -ForegroundColor Red
                 }
-            }
-            else {
-                Write-Host "No matching open ticket found for Alert UID: $targetUID"
-            
-                # Check if there's a closed ticket with this UID for informational purposes
-                $closedAlert = $alertsFromReport | Where-Object { $_.CFDattoAlertUID -eq $targetUID }
-                if ($closedAlert) {
-                    Write-Host "Found closed ticket with this UID: $($closedAlert.Faultid) (Status: $($closedAlert.tstatusdesc))"
-                }
-            }
-        }
-        catch {
-            Write-Host "ERROR searching for existing tickets using report: $($_.Exception.Message)" -ForegroundColor Red
-            # Continue processing normally if search fails
-        }
-    
-        if ($Request.Body.resolvedAlert -eq "true") {
-            Write-Host "Processing resolved alert for UID: $targetUID"
-        
-            if ($null -ne $ticketidHalo) {
-                Write-Host "Closing ticket ID: $ticketidHalo"
-                $TicketID = $ticketidHalo
-        
+
+                Write-Host "Closing ticket ID: $TicketID"
+
                 # Close the ticket
                 $TicketUpdate = @{
                     id        = $TicketID 
@@ -521,17 +524,24 @@ try {
         else {
             # Check for alert consolidation before creating new tickets
             Write-Host "Checking if alert should be consolidated with existing ticket..."
+            $consolidationScope = if ($contractDecision.IsCustomerOverride) {
+                @{
+                    client_id     = $HaloClientDattoMatch
+                    site_id       = $HaloTicketCreate.site_id
+                    tickettype_id = $HaloTicketCreate.tickettype_id
+                }
+            }
         
             # First check for memory usage alerts
             $wasConsolidated = $false
             if ($TicketSubject -like "*Memory Usage reached*") {
                 Write-Host "Detected memory usage alert, checking for memory usage consolidation..."
-                $wasConsolidated = Test-MemoryUsageConsolidation -HaloTicketCreate $HaloTicketCreate -AlertWebhook $AlertWebhook
+                $wasConsolidated = Test-MemoryUsageConsolidation -HaloTicketCreate $HaloTicketCreate -AlertWebhook $AlertWebhook -TicketScope $consolidationScope
             }
         
             # If not a memory usage alert or memory consolidation failed, try general consolidation
             if (-not $wasConsolidated) {
-                $wasConsolidated = Test-AlertConsolidation -HaloTicketCreate $HaloTicketCreate -AlertWebhook $AlertWebhook
+                $wasConsolidated = Test-AlertConsolidation -HaloTicketCreate $HaloTicketCreate -AlertWebhook $AlertWebhook -TicketScope $consolidationScope
             }
         
             if ($wasConsolidated) {

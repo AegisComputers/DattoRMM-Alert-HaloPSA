@@ -14,6 +14,9 @@ function Get-DeviceTypeFromAlert {
     
     .PARAMETER DattoDevice
     The Datto device object containing device information
+
+    .PARAMETER DattoCategoryOnly
+    Return Unknown when Datto does not provide a recognised category.
     
     .RETURNS
     String: "Server", "PC", or "Unknown"
@@ -26,7 +29,9 @@ function Get-DeviceTypeFromAlert {
     #>
     param(
         [Parameter(Mandatory)]
-        [PSObject]$DattoDevice
+        [PSObject]$DattoDevice,
+
+        [switch]$DattoCategoryOnly
     )
     
     try {
@@ -47,9 +52,7 @@ function Get-DeviceTypeFromAlert {
             }
         }
 
-        write-Host "Datto deviceType.category: $deviceTypeCategory"
-        
-        if ($deviceTypeCategory -and $deviceTypeCategory -ne "") {
+        if ($deviceTypeCategory) {
             Write-Host "Datto deviceType.category: $deviceTypeCategory"
             
             # Map Datto device types to our categories
@@ -61,14 +64,14 @@ function Get-DeviceTypeFromAlert {
                 Write-Host "Device identified as PC (Datto Category: $deviceTypeCategory)"
                 return "PC"
             }
-            else {
-                Write-Host "Unknown Datto device category '$deviceTypeCategory', will try hostname pattern matching"
-            }
         }
-        else {
-            Write-Host "No deviceType.category found, will try hostname pattern matching"
+
+        if ($DattoCategoryOnly) {
+            return "Unknown"
         }
-        
+
+        Write-Host "Datto category '$deviceTypeCategory' is missing or unrecognised. Trying hostname patterns."
+
         # PRIORITY 2: Fallback to hostname patterns (with word boundaries to avoid false matches)
         if ($DattoDevice.hostname) {
             $hostname = $DattoDevice.hostname.ToUpper()
@@ -268,6 +271,12 @@ function Get-ContractTicketingDecision {
     
     .PARAMETER ClientID
     The Halo client ID
+
+    .PARAMETER CustomerDeviceOverrides
+    JSON from the Halo customer field mapping Datto device UIDs or device groups to ticket destinations.
+
+    .PARAMETER AssuredSupportTicketTypeId
+    The Halo ticket type ID for Assured Support overrides.
     
     .NOTES
     - Contracts MUST be retrieved with -FullObjects flag to access custom fields
@@ -275,7 +284,7 @@ function Get-ContractTicketingDecision {
     - Returns ticket type 8 (contract) if device is eligible, type 9 (non-contract) otherwise
     
     .RETURNS
-    Hashtable with TicketTypeId, ChargeRate, ContractId, DeviceType, IsEligible, and Reason
+    Hashtable with TicketTypeId, ChargeRate, ContractId, DeviceType, IsEligible, Reason, and IsCustomerOverride
     #>
     param(
         [Parameter(Mandatory)]
@@ -293,26 +302,81 @@ function Get-ContractTicketingDecision {
         
         [int]$ContractTicketTypeId = 8,
         
-        [int]$NonContractTicketTypeId = 9
+        [int]$NonContractTicketTypeId = 9,
+
+        [string]$CustomerDeviceOverrides,
+
+        [int]$AssuredSupportTicketTypeId
     )
     
     Write-Host "=== Contract Ticketing Decision Process ==="
     
     $result = @{
-        TicketTypeId = $NonContractTicketTypeId
-        ChargeRate   = 0
-        ContractId   = $null
-        DeviceType   = "Unknown"
-        IsEligible   = $false
-        Reason       = "No contract found"
-        ContractRef  = $null
+        TicketTypeId       = $NonContractTicketTypeId
+        ChargeRate         = 0
+        ContractId         = $null
+        DeviceType         = "Unknown"
+        IsEligible         = $false
+        Reason             = "No contract found"
+        ContractRef        = $null
+        IsCustomerOverride = $false
     }
-    
+
+    $deviceType = Get-DeviceTypeFromAlert -DattoDevice $DattoDevice
+    $result.DeviceType = $deviceType
+
+    if (-not [string]::IsNullOrWhiteSpace($CustomerDeviceOverrides)) {
+        try {
+            $overrides = ConvertFrom-Json -InputObject $CustomerDeviceOverrides -AsHashtable -NoEnumerate
+        }
+        catch {
+            throw "Customer $ClientID has invalid JSON in the Datto device overrides field."
+        }
+        if ($overrides -isnot [System.Collections.IDictionary]) {
+            throw "Customer $ClientID must use a JSON object for Datto device overrides."
+        }
+
+        $deviceUid = $DattoDevice.deviceUid
+        $ruleKeys = $overrides.PSBase.Keys
+        $matchingKeys = @($ruleKeys -eq $deviceUid)
+        if ($matchingKeys.Count -eq 0 -and ($ruleKeys -match '^(Servers|Workstations)$')) {
+            $group = switch (Get-DeviceTypeFromAlert -DattoDevice $DattoDevice -DattoCategoryOnly) {
+                'Server' { 'Servers' }
+                'PC' { 'Workstations' }
+            }
+            if ($group) {
+                $matchingKeys = @($ruleKeys -eq $group)
+            }
+        }
+        if ($matchingKeys.Count -gt 1) {
+            throw "Customer $ClientID has multiple overrides for '$($matchingKeys[0])'."
+        }
+        if ($matchingKeys.Count -eq 1) {
+            $ruleKey = $matchingKeys[0]
+            $destination = $overrides[$ruleKey]
+            if ($destination -isnot [string]) {
+                throw "Customer $ClientID must specify one override destination for '$ruleKey'."
+            }
+            switch ($destination) {
+                'Assured Support' {
+                    if ($AssuredSupportTicketTypeId -le 0 -or $AssuredSupportTicketTypeId -in @($ContractTicketTypeId, $NonContractTicketTypeId)) {
+                        throw "Configure a distinct Assured Support ticket type ID for the Datto device override."
+                    }
+                    $result.TicketTypeId = $AssuredSupportTicketTypeId
+                }
+                'Non-Contract' {}
+                'MSA' {}
+                default { throw "Customer $ClientID has an invalid override destination for '$ruleKey'." }
+            }
+            if ($destination -ne 'MSA') {
+                $result.IsCustomerOverride = $true
+                $result.Reason = "Customer override for '$ruleKey' uses $destination"
+                return $result
+            }
+        }
+    }
+
     try {
-        # Step 1: Determine device type
-        $deviceType = Get-DeviceTypeFromAlert -DattoDevice $DattoDevice
-        $result.DeviceType = $deviceType
-        
         # Step 2: Ensure $Contracts is always an array to avoid .Count property errors
         # Handle null, empty, and single-object cases
         if ($null -eq $Contracts -or $Contracts.Count -eq 0) {
@@ -439,7 +503,9 @@ function Get-ContractTicketingDecision {
             # Step 8: Build final result
             $result.TicketTypeId = $ticketingDecision.TicketTypeId
             $result.ChargeRate = $ticketingDecision.ChargeRate
-            $result.ContractId = $latestContract.id
+            if ($isEligible) {
+                $result.ContractId = $latestContract.id
+            }
             $result.ContractRef = $latestContract.ref
             $result.IsEligible = $isEligible
             $result.Reason = $ticketingDecision.Reason

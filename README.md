@@ -27,6 +27,28 @@ Once created, make a note of the ID for this field. The ID will appear at the en
 > [!IMPORTANT]
 > Ensure that you correctly note the custom field ID in Halo, as using the wrong ID can cause alerts to fail to match the correct field, leading to incomplete or incorrect ticket creation.
 
+## Customer device support overrides
+
+Use a Halo customer field to choose a ticket destination for servers, workstations, or individual Datto devices.
+
+1. In Halo, create a **Customer** custom field of type **Memo** named `DattoDeviceSupportOverrides`. Add it to the customer record and copy its numeric field ID. [Halo custom fields guide](https://www.usehalo.com/guides/1938)
+2. In `Config/AlertingConfig.json`, set `ContractManagement.CustomerDeviceOverridesFieldId` to that field ID. Set `ContractManagement.AssuredSupportTicketTypeId` to your Halo Assured Support ticket type ID if you use that destination. Non-Contract uses `ContractManagement.NonContractTicketTypeId`.
+3. Paste a JSON object into the field on each relevant Halo customer. Use the optional `Servers` and `Workstations` keys for group defaults and Datto device UIDs for individual exceptions.
+
+   ```json
+   {
+     "Servers": "MSA",
+     "Workstations": "Non-Contract",
+     "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa": "Assured Support"
+   }
+   ```
+
+A device UID entry takes priority over its group default. Datto's Server category uses `Servers`, while Desktop, Laptop and Workstation use `Workstations`. A missing or unrecognised category can still match a UID entry.
+
+An `MSA` entry uses the normal agreement lookup and checks the agreement's `CFDevicesSupported` field. An Assured Support or Non-Contract entry takes priority over customer email routing and uses the selected ticket type with no MSA agreement attached. Devices without a matching entry follow the usual contract rules. A field ID of `0` disables the feature, and a blank customer field leaves that customer on the usual contract rules.
+
+When Datto resolves an override alert, the automation records the resolution with `chargerate = 0` before closing it. Halo's existing invoice workflow still runs after the action succeeds. Check the resulting action and invoice on a test ticket in your Halo environment before enabling the rule for a customer.
+
 ## Variables Configuration
 
 These variables are required to configure the script:
